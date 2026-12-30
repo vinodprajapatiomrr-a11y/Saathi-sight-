@@ -1,0 +1,312 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Reusable Security Primitives ===
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'vinodprajapatiomrr@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isApprovedAndAvailableVolunteer() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/volunteers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/volunteers/$(request.auth.uid)).data.status == 'approved' &&
+        get(/databases/$(database)/documents/volunteers/$(request.auth.uid)).data.available == true;
+    }
+
+    // === Entity Validation Blueprints ===
+    function isAllowedLanguageList(langs) {
+      return langs is list &&
+        langs.size() >= 1 &&
+        langs.size() <= 6 &&
+        langs[0] is string &&
+        langs.hasOnly([
+          'English', 'Hindi', 'Tamil', 'Telugu', 'Bengali', 'Marathi',
+          'Gujarati', 'Kannada', 'Malayalam', 'Punjabi', 'Odia', 'Urdu'
+        ]);
+    }
+
+    function isValidVolunteer(data) {
+      return data.keys().hasAll([
+          'uid', 'name', 'email', 'languages', 'agreedToSafety',
+          'status', 'available', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'email', 'languages', 'agreedToSafety',
+          'status', 'available', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        isAllowedLanguageList(data.languages) &&
+        data.agreedToSafety is bool &&
+        data.status in ['pending', 'approved', 'rejected', 'suspended'] &&
+        data.available is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        // Non-approved volunteers can never be marked available
+        (data.status == 'approved' || data.available == false);
+    }
+
+    function isValidCallRequest(data) {
+      return data.keys().hasAll([
+          'callerId', 'callerName', 'language', 'callerPeerId',
+          'volunteerId', 'volunteerName', 'volunteerPeerId',
+          'status', 'endedBy', 'createdAt', 'updatedAt', 'expiresAt'
+        ]) &&
+        data.keys().hasOnly([
+          'callerId', 'callerName', 'language', 'callerPeerId',
+          'volunteerId', 'volunteerName', 'volunteerPeerId',
+          'status', 'endedBy', 'createdAt', 'acceptedAt', 'updatedAt', 'expiresAt'
+        ]) &&
+        isValidId(data.callerId) &&
+        data.callerName is string && data.callerName.size() >= 1 && data.callerName.size() <= 80 &&
+        data.language in ['en', 'hi'] &&
+        data.callerPeerId is string && data.callerPeerId.size() >= 4 && data.callerPeerId.size() <= 120 &&
+        data.callerPeerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.volunteerId is string && data.volunteerId.size() <= 128 &&
+        data.volunteerId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.volunteerName is string && data.volunteerName.size() <= 80 &&
+        data.volunteerPeerId is string && data.volunteerPeerId.size() <= 120 &&
+        data.volunteerPeerId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.status in ['searching', 'accepted', 'ended', 'expired', 'cancelled'] &&
+        data.endedBy is string && data.endedBy.size() <= 128 &&
+        data.endedBy.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.createdAt is timestamp &&
+        (!('acceptedAt' in data) || data.acceptedAt == null || data.acceptedAt is timestamp) &&
+        data.updatedAt is timestamp &&
+        data.expiresAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll([
+          'reporterId', 'reportedVolunteerId', 'reportedVolunteerName',
+          'requestId', 'reason', 'details', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'reporterId', 'reportedVolunteerId', 'reportedVolunteerName',
+          'requestId', 'reason', 'details', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.reporterId) &&
+        isValidId(data.reportedVolunteerId) &&
+        data.reportedVolunteerName is string && data.reportedVolunteerName.size() <= 80 &&
+        isValidId(data.requestId) &&
+        data.reason in ['rude_behavior', 'safety_concern', 'wrong_advice', 'other'] &&
+        data.details is string && data.details.size() <= 500 &&
+        data.status in ['open', 'reviewed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // === Admins Collection ===
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // === Volunteers Collection (PII: email restricted to owner or admin) ===
+    match /volunteers/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isOwner(userId) &&
+        isValidId(userId) &&
+        isValidVolunteer(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().agreedToSafety == true &&
+        incoming().status == 'pending' &&
+        incoming().available == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidVolunteer(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Admin approval / rejection / suspension
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'available', 'updatedAt'])
+          ) ||
+          // Approved volunteer toggling availability or updating display name / languages
+          (
+            isOwner(userId) &&
+            existing().status == 'approved' &&
+            incoming().status == existing().status &&
+            incoming().agreedToSafety == existing().agreedToSafety &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'languages', 'available', 'updatedAt'])
+          ) ||
+          // Pending or rejected volunteer editing profile info (cannot self-approve or go available)
+          (
+            isOwner(userId) &&
+            existing().status in ['pending', 'rejected'] &&
+            incoming().status == existing().status &&
+            incoming().available == false &&
+            incoming().agreedToSafety == existing().agreedToSafety &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'languages', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // === Live Call Requests Collection (PeerJS signaling metadata) ===
+    match /callRequests/{requestId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        (
+          existing().callerId == request.auth.uid ||
+          existing().volunteerId == request.auth.uid ||
+          (existing().status == 'searching' && isApprovedAndAvailableVolunteer()) ||
+          isAdmin()
+        );
+
+      allow list: if isVerifiedUser() &&
+        (
+          existing().callerId == request.auth.uid ||
+          existing().volunteerId == request.auth.uid ||
+          (existing().status == 'searching' && isApprovedAndAvailableVolunteer()) ||
+          isAdmin()
+        );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        isValidCallRequest(incoming()) &&
+        incoming().callerId == request.auth.uid &&
+        incoming().volunteerId == '' &&
+        incoming().volunteerName == '' &&
+        incoming().volunteerPeerId == '' &&
+        incoming().endedBy == '' &&
+        incoming().status == 'searching' &&
+        (!('acceptedAt' in incoming()) || incoming().acceptedAt == null) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().expiresAt > request.time &&
+        incoming().expiresAt <= request.time + duration.value(90, 's');
+
+      allow update: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        isValidCallRequest(incoming()) &&
+        incoming().callerId == existing().callerId &&
+        incoming().callerName == existing().callerName &&
+        incoming().language == existing().language &&
+        incoming().callerPeerId == existing().callerPeerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().expiresAt == existing().expiresAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          // Terminal state lock for non-admins
+          (
+            !(existing().status in ['ended', 'expired', 'cancelled']) &&
+            (
+              // Action 1: First approved & available volunteer accepts atomically
+              (
+                existing().status == 'searching' &&
+                existing().volunteerId == '' &&
+                existing().callerId != request.auth.uid &&
+                isApprovedAndAvailableVolunteer() &&
+                incoming().status == 'accepted' &&
+                incoming().volunteerId == request.auth.uid &&
+                incoming().volunteerName.size() >= 1 &&
+                incoming().volunteerPeerId.size() >= 4 &&
+                incoming().acceptedAt == request.time &&
+                incoming().endedBy == '' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'volunteerId', 'volunteerName', 'volunteerPeerId', 'acceptedAt', 'updatedAt'
+                ])
+              ) ||
+              // Action 2: Caller cancels or expires their own searching request
+              (
+                existing().callerId == request.auth.uid &&
+                existing().status == 'searching' &&
+                incoming().status in ['cancelled', 'expired'] &&
+                incoming().endedBy == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedBy', 'updatedAt'])
+              ) ||
+              // Action 3: Caller or assigned volunteer ends an active call
+              (
+                (existing().callerId == request.auth.uid || existing().volunteerId == request.auth.uid) &&
+                existing().status == 'accepted' &&
+                incoming().status == 'ended' &&
+                incoming().endedBy == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedBy', 'updatedAt'])
+              )
+            )
+          )
+        );
+
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // === Safety Reports Collection ===
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isVerifiedUser() && (
+        existing().reporterId == request.auth.uid || isAdmin()
+      );
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(reportId) &&
+        isValidReport(incoming()) &&
+        incoming().reporterId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/callRequests/$(incoming().requestId)) &&
+        get(/databases/$(database)/documents/callRequests/$(incoming().requestId)).data.callerId == request.auth.uid &&
+        get(/databases/$(database)/documents/callRequests/$(incoming().requestId)).data.volunteerId == incoming().reportedVolunteerId;
+
+      allow update: if isAdmin() &&
+        isValidId(reportId) &&
+        isValidReport(incoming()) &&
+        incoming().reporterId == existing().reporterId &&
+        incoming().reportedVolunteerId == existing().reportedVolunteerId &&
+        incoming().requestId == existing().requestId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isValidId(reportId) && isAdmin();
+    }
+  }
+}

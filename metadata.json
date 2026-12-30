@@ -1,0 +1,6 @@
+{
+  "name": "Saathi Sight",
+  "description": "A responsive, high-contrast camera companion for blind and low-vision users in India to describe scenes, read text, and identify Indian Rupee notes in the browser.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
