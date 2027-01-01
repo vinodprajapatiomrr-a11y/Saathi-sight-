@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
@@ -339,6 +340,7 @@ async function createServer() {
   const port = Number(process.env.PORT) || 3000;
 
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -1592,7 +1594,46 @@ async function createServer() {
     }
   });
 
-  if (!isProd) {
+  // Return clean JSON 404 for unknown API endpoints instead of falling through to SPA HTML
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Catch malformed JSON, oversized payloads, and unexpected Express errors cleanly
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const errObj = typeof err === 'object' && err !== null ? (err as { type?: unknown; status?: unknown; statusCode?: unknown }) : {};
+    const status =
+      typeof errObj.status === 'number'
+        ? errObj.status
+        : typeof errObj.statusCode === 'number'
+          ? errObj.statusCode
+          : 500;
+    if (errObj.type === 'entity.too.large' || status === 413) {
+      res.status(413).json({
+        error: 'The uploaded file or photo is too large. Please choose a smaller file.',
+      });
+      return;
+    }
+    if (status === 400 && errObj.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid request format.' });
+      return;
+    }
+    console.error('Saathi Sight server middleware error:', err);
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: 'Something went wrong on the server. Please try again.',
+    });
+  });
+
+  const distDir = path.resolve(__dirname, 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+  const hasDistBuild = fs.existsSync(distIndex);
+  const serveStatic = isProd || (process.env.NODE_ENV !== 'development' && hasDistBuild);
+
+  if (!serveStatic) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1620,17 +1661,39 @@ async function createServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    if (hasDistBuild) {
+      app.use(express.static(distDir, { maxAge: '1h', index: 'index.html' }));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(distIndex, (sendErr) => {
+          if (sendErr && !res.headersSent) {
+            console.error('Saathi Sight failed to serve index.html:', sendErr);
+            res.status(503).send('Service temporarily unavailable. Please refresh in a moment.');
+          }
+        });
+      });
+    } else {
+      console.error('Saathi Sight production build missing at:', distIndex);
+      app.get('*', (_req: Request, res: Response) => {
+        res.status(503).send('App build is not ready yet. Please try again in a moment.');
+      });
+    }
   }
 
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Saathi Sight server running on http://localhost:${port}`);
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(
+      `Saathi Sight server running on http://0.0.0.0:${port} (mode=${serveStatic ? 'static' : 'dev'})`
+    );
   });
+
+  // Prevent 502 Bad Gateway race conditions behind Cloud Run / reverse-proxy load balancers
+  // whose idle keep-alive timeout (~60s) exceeds Node.js default (5s).
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Saathi Sight unhandled promise rejection:', reason);
+});
 
 createServer().catch((err) => {
   console.error('Failed to start server:', err);
